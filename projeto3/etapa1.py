@@ -1,21 +1,25 @@
-from pathlib import Path
+"""Etapa 1: carrega LIVRO1 (corretora) e LIVRO2 (boletas) e padroniza formatos."""
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pandas as pd
 
-try:
-    from tqdm import tqdm
-except ImportError:
-    tqdm = None
-
-PASTA_EXCELS = Path("excels")
-ARQUIVO_LIVRO1 = PASTA_EXCELS / "LIVRO1.xlsx"
-ARQUIVO_LIVRO2 = PASTA_EXCELS / "LIVRO2.xlsx"
-ABA_LIVRO2 = "BI.BI-T"
+from common import barra, pasta_saida, salvar_excel, tick
+from config import (
+    ABA_LIVRO2,
+    ARQUIVO_LIVRO1,
+    ARQUIVO_LIVRO2,
+    COLS_LIVRO1_OBRIG,
+    COLS_LIVRO2_OBRIG,
+)
 
 
 def _converter_valor_br(serie: pd.Series) -> pd.Series:
-    """Converte string no formato brasileiro ('13.584,00' ou '67,92') para float."""
+    """String no formato brasileiro ('13.584,00' ou '67,92') -> float."""
+    if pd.api.types.is_numeric_dtype(serie):
+        return serie.astype(float)
     return (
         serie.astype(str)
         .str.strip()
@@ -32,6 +36,12 @@ def _limpar_strings(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _validar_colunas(df: pd.DataFrame, obrigatorias: set[str], nome: str) -> None:
+    faltando = obrigatorias - set(df.columns)
+    if faltando:
+        raise ValueError(f"{nome} sem colunas obrigatorias: {sorted(faltando)}")
+
+
 def _carregar_livro1(caminho: Path) -> pd.DataFrame:
     df = pd.read_excel(caminho)
 
@@ -40,17 +50,17 @@ def _carregar_livro1(caminho: Path) -> pd.DataFrame:
     df["valor_operacao_ajuste"] = _converter_valor_br(df["valor_operacao_ajuste"])
 
     df = _limpar_strings(df)
+    _validar_colunas(df, COLS_LIVRO1_OBRIG, "LIVRO1")
 
     df["saldo_disponivel"] = df["quantidade"]
     df["l1_id"] = range(len(df))
-
     return df
 
 
 def _carregar_livro2(caminho: Path) -> pd.DataFrame:
     df = pd.read_excel(caminho, sheet_name=ABA_LIVRO2)
 
-    # Renomeia usando índice posicional para a coluna com acento (col 6)
+    # Renomeia por indice posicional (col 6 tem acento em "Preco Medio")
     colunas_novas = {
         df.columns[0]: "boleta",
         df.columns[1]: "tipo",
@@ -64,88 +74,49 @@ def _carregar_livro2(caminho: Path) -> pd.DataFrame:
     }
     df = df.rename(columns=colunas_novas)
 
+    # Cast defensivo: se a planilha vier com datas como texto ele nao quebra
+    df["data"] = pd.to_datetime(df["data"], errors="coerce")
+    df["data_zeragem"] = pd.to_datetime(df["data_zeragem"], errors="coerce")
+
     df["boleta"] = df["boleta"].astype(str).str.strip()
     df = _limpar_strings(df)
-    df["l2_id"] = range(len(df))
+    _validar_colunas(df, COLS_LIVRO2_OBRIG, "LIVRO2")
 
+    df["l2_id"] = range(len(df))
     return df
 
 
-def preparar_dados() -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Carrega e padroniza LIVRO1 e LIVRO2 em paralelo. Retorna (livro1, livro2)."""
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        fut1 = executor.submit(_carregar_livro1, ARQUIVO_LIVRO1)
-        fut2 = executor.submit(_carregar_livro2, ARQUIVO_LIVRO2)
-        livro1 = fut1.result()
-        livro2 = fut2.result()
-
-    return livro1, livro2
-
-
-def _validar(livro1: pd.DataFrame, livro2: pd.DataFrame) -> None:
-    erros = []
-
+def _avisos_validacao(livro1: pd.DataFrame, livro2: pd.DataFrame) -> list[str]:
+    avisos: list[str] = []
     if livro1["data_pregao"].isna().any():
-        n = livro1["data_pregao"].isna().sum()
-        erros.append(f"  [LIVRO1] {n} datas invalidas em 'data_pregao'")
-
+        avisos.append(f"[LIVRO1] {livro1['data_pregao'].isna().sum()} datas invalidas em 'data_pregao'")
     if livro1["preco_ajuste"].isna().any():
-        n = livro1["preco_ajuste"].isna().sum()
-        erros.append(f"  [LIVRO1] {n} valores invalidos em 'preco_ajuste'")
-
+        avisos.append(f"[LIVRO1] {livro1['preco_ajuste'].isna().sum()} valores invalidos em 'preco_ajuste'")
     if livro2["data"].isna().any():
-        n = livro2["data"].isna().sum()
-        erros.append(f"  [LIVRO2] {n} datas invalidas em 'data'")
-
-    if erros:
-        print("  Avisos de validacao:")
-        for e in erros:
-            print(e)
-
-
-def _barra(descricao: str, total: int):
-    if tqdm:
-        return tqdm(
-            total=total,
-            desc=f"  {descricao}",
-            unit="passo",
-            bar_format="{l_bar}{bar:30}{r_bar}",
-        )
-    return None
+        avisos.append(f"[LIVRO2] {livro2['data'].isna().sum()} datas invalidas em 'data'")
+    return avisos
 
 
 def executar() -> tuple[pd.DataFrame, pd.DataFrame]:
-    # 4 passos: carregar L1, carregar L2, validar, salvar Excel
-    barra = _barra("Etapa 1", 4)
+    with barra("Etapa 1", 4) as bar:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            fut1 = executor.submit(_carregar_livro1, ARQUIVO_LIVRO1)
+            fut2 = executor.submit(_carregar_livro2, ARQUIVO_LIVRO2)
+            livro1 = fut1.result()
+            tick(bar, "LIVRO1 carregado")
+            livro2 = fut2.result()
+            tick(bar, "LIVRO2 carregado")
 
-    def _tick(msg: str) -> None:
-        if barra:
-            barra.set_postfix_str(msg)
-            barra.update(1)
-        else:
-            print(f"  {msg}")
+        avisos = _avisos_validacao(livro1, livro2)
+        if avisos:
+            print("  Avisos:")
+            for a in avisos:
+                print(f"    - {a}")
+        tick(bar, "dados validados")
 
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        fut1 = executor.submit(_carregar_livro1, ARQUIVO_LIVRO1)
-        fut2 = executor.submit(_carregar_livro2, ARQUIVO_LIVRO2)
-        livro1 = fut1.result()
-        _tick("LIVRO1 carregado")
-        livro2 = fut2.result()
-        _tick("LIVRO2 carregado")
-
-    _validar(livro1, livro2)
-    _tick("dados validados")
-
-    pasta_saida = Path("saida")
-    pasta_saida.mkdir(parents=True, exist_ok=True)
-    caminho = pasta_saida / "etapa1_dados_padronizados.xlsx"
-    with pd.ExcelWriter(caminho, engine="openpyxl") as writer:
-        livro1.to_excel(writer, sheet_name="LIVRO1", index=False)
-        livro2.to_excel(writer, sheet_name="LIVRO2", index=False)
-    _tick(f"salvo -> {caminho}")
-
-    if barra:
-        barra.close()
+        caminho = pasta_saida() / "etapa1_dados_padronizados.xlsx"
+        salvar_excel(caminho, {"LIVRO1": livro1, "LIVRO2": livro2})
+        tick(bar, f"salvo -> {caminho}")
 
     print(f"\n  LIVRO1: {len(livro1):,} linhas  |  LIVRO2: {len(livro2):,} linhas")
     return livro1, livro2
